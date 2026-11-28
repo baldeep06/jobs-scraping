@@ -16,6 +16,7 @@ class Company(BaseModel):
     ats: str
     slug: str
     job_ids_hash: str | None = None
+    jobs_hash: str | None = None  # see pipeline.interns_hash
     # Tenant host and site/domain for Workday, Eightfold and Oracle HCM (one pair for all three).
     workday_host: str | None = None
     workday_site: str | None = None
@@ -135,6 +136,9 @@ class CompanyOutcome:
     seen_ids: set[str] = field(default_factory=set)
     ids_hash: str | None = None
     unchanged: bool = False
+    # The listing changed but its internships did not (only other postings came and went).
+    interns_unchanged: bool = False
+    jobs_hash: str | None = None
     invalid: int = 0
     confirmed_empty: bool = False
     # Listed but not read this time: seen (so not missing) and neither re-enriched nor closed.

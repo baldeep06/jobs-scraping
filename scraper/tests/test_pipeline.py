@@ -124,3 +124,21 @@ def test_rejected_ids_include_postings_enrichment_drops_for_stateful_sites():
 def test_truncated_flag_reaches_the_outcome():
     out = process(ACME, FetchResult(jobs=[raw("1")], truncated=True))
     assert out.truncated
+
+
+def test_process_flags_a_board_whose_internships_did_not_change():
+    first = process(ACME, FetchResult(jobs=[raw("1"), raw("2", title="Account Executive")]))
+    assert first.jobs_hash and not first.interns_unchanged
+    company = ACME.model_copy(update={"job_ids_hash": first.ids_hash, "jobs_hash": first.jobs_hash})
+    # Only a non-intern posting came and went: the internships are the same.
+    churn = process(company, FetchResult(jobs=[raw("1"), raw("3", title="Sales Lead")]))
+    assert not churn.unchanged and churn.interns_unchanged
+    assert churn.jobs_hash == first.jobs_hash and churn.ids_hash != first.ids_hash
+    # An internship edited (here, retitled) is a change.
+    edited = process(company, FetchResult(jobs=[raw("1", title="Data Science Intern")]))
+    assert not edited.interns_unchanged
+
+
+def test_half_fetched_board_has_no_interns_hash():
+    out = process(ACME, FetchResult(jobs=[raw("1")], pending_ids={"2"}))
+    assert out.jobs_hash is None and not out.interns_unchanged

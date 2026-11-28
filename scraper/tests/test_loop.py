@@ -117,3 +117,42 @@ def test_workflows_loop_and_start_their_successor(name, args, every):
 def test_the_old_hot_workflow_is_gone():
     # Its successor would otherwise poll the whole hot tier alongside the lanes.
     assert not (ROOT / ".github/workflows/scrape-hot.yml").exists()
+
+
+class FakeConn:
+    def __init__(self, drop_ping=False):
+        self.closed = False
+        self.drop_ping = drop_ping
+
+    def execute(self, sql):
+        if self.drop_ping:
+            raise cli.psycopg.OperationalError("server closed the connection")
+
+    def close(self):
+        self.closed = True
+
+
+def loop_with(monkeypatch, conns, cycles=3):
+    """Run `run --lane express` in loop mode on fake time; returns the connections opened."""
+    opened = []
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@h/db")
+    monkeypatch.setattr(cli, "_connect", lambda: opened.append(conns.pop(0)) or opened[-1])
+    monkeypatch.setattr(cli, "_poll_and_write", lambda conn, args, started: 0)
+    real = cli.run_loop
+    clock = Clock()
+    monkeypatch.setattr(
+        cli, "run_loop", lambda once, s, e: real(once, cycles * 60, 60, clock.now, clock.sleep)
+    )
+    assert cli.main(["run", "--lane", "express", "--loop-minutes", "1"]) == 0
+    return opened
+
+
+def test_loop_reuses_one_connection_and_closes_it_at_the_end(monkeypatch):
+    opened = loop_with(monkeypatch, [FakeConn(), FakeConn()])
+    assert len(opened) == 1 and opened[0].closed
+
+
+def test_loop_reconnects_when_the_held_connection_dropped(monkeypatch):
+    dropped, fresh = FakeConn(drop_ping=True), FakeConn()
+    opened = loop_with(monkeypatch, [dropped, fresh], cycles=2)
+    assert opened == [dropped, fresh] and dropped.closed and fresh.closed

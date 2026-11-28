@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +9,7 @@ from psycopg.types.json import Jsonb
 
 from scraper.adapters.base import AGGREGATOR_ATS, BIGTECH_ATS, FAST_ATS
 from scraper.dedupe import (
+    CLOSE_AFTER_MISSES,
     REPOST_WINDOW,
     ClosurePlan,
     Decision,
@@ -114,7 +115,8 @@ def get_companies(
     limit: int = 1000,
 ) -> list[Company]:
     rows = conn.execute(
-        """select id, name, ats, slug, job_ids_hash, workday_host, workday_site from companies
+        """select id, name, ats, slug, job_ids_hash, jobs_hash, workday_host, workday_site
+           from companies
            where ats = any(%(ats)s) and tier <> 'inactive'
              and (%(tier)s::text is null or tier = %(tier)s)
              and (%(slug)s::text is null or slug = %(slug)s)
@@ -387,9 +389,119 @@ def _touch_seen(
     )
 
 
+# last_seen_at only feeds the 120-day repost window, so an unchanged board refreshes it at most
+# this often instead of rewriting every open job on every poll (that write traffic is what used
+# up the free plan's egress quota).
+SEEN_REFRESH = timedelta(hours=6)
+
+
+def batchable(outcome: CompanyOutcome) -> bool:
+    """A board whose internships are unchanged, with nothing else to record: ingest_unchanged
+    can write it."""
+    return (
+        outcome.ok
+        and (outcome.unchanged or outcome.interns_unchanged)
+        and not (outcome.pending_ids or outcome.rejected_ids or outcome.forgotten_ids)
+    )
+
+
+def ingest_unchanged(
+    conn: psycopg.Connection, outcomes: list[CompanyOutcome], now: datetime
+) -> IngestStats:
+    """Write many unchanged boards (see batchable) in three statements, not ~8 per company.
+
+    Same effect as ingest() for each: seen jobs stay open (miss_count reset), jobs missing from
+    the board count a miss and close at CLOSE_AFTER_MISSES, the company's poll is recorded.
+    """
+    stats = IngestStats(seen=sum(len(o.seen_ids) for o in outcomes))
+    if not outcomes:
+        return stats
+    seen = [(o.company.id, o.company.ats, sid) for o in outcomes for sid in sorted(o.seen_ids)]
+    # Same rule as ingest(): an empty or invalid/truncated board counts no misses.
+    judged = [
+        o
+        for o in outcomes
+        if (o.seen_ids or o.confirmed_empty) and not o.invalid and not o.truncated
+    ]
+    params = {
+        "now": now,
+        "stale": now - SEEN_REFRESH,
+        "s_cid": [s[0] for s in seen],
+        "s_src": [s[1] for s in seen],
+        "s_sid": [s[2] for s in seen],
+        "c_cid": [o.company.id for o in judged],
+        "c_src": [o.company.ats for o in judged],
+        "cids": [o.company.id for o in outcomes],
+        "hashes": [o.ids_hash for o in outcomes],
+        "interns": [bool(o.jobs) for o in outcomes],
+        "close_after": CLOSE_AFTER_MISSES,
+    }
+    seen_cte = """s(cid, src, sid) as (
+        select * from unnest(%(s_cid)s::bigint[], %(s_src)s::text[], %(s_sid)s::text[]))"""
+    with conn.transaction():
+        conn.execute(
+            f"""with {seen_cte},
+               touched as (
+                 update job_sources js set last_seen_at = %(now)s from s
+                 where js.company_id = s.cid and js.source = s.src and js.source_job_id = s.sid
+                   and js.last_seen_at < %(stale)s)
+               update jobs j set last_seen_at = %(now)s, miss_count = 0
+               from job_sources js join s on js.company_id = s.cid and js.source = s.src
+                                         and js.source_job_id = s.sid
+               where j.id = js.job_id and j.status = 'open'
+                 and (j.last_seen_at < %(stale)s or j.miss_count <> 0)""",
+            params,
+        )
+        if judged:
+            row = conn.execute(
+                f"""with {seen_cte},
+                   c(cid, src) as (select * from unnest(%(c_cid)s::bigint[], %(c_src)s::text[])),
+                   missing as (
+                     select js.job_id from job_sources js
+                     join c on js.company_id = c.cid and js.source = c.src
+                     left join s on s.cid = js.company_id and s.src = js.source
+                                and s.sid = js.source_job_id
+                     group by js.job_id, js.company_id
+                     having bool_and(s.sid is null)),
+                   hit as (
+                     update jobs j set
+                       miss_count = j.miss_count + 1,
+                       status = case when j.miss_count + 1 >= %(close_after)s then 'closed'
+                                     else j.status end,
+                       closed_at = case when j.miss_count + 1 >= %(close_after)s then %(now)s
+                                        else j.closed_at end,
+                       updated_at = case when j.miss_count + 1 >= %(close_after)s then %(now)s
+                                         else j.updated_at end
+                     where j.status = 'open' and j.id in (select job_id from missing)
+                     returning j.status)
+                   select count(*) filter (where status = 'closed') as closed from hit""",
+                params,
+            ).fetchone()
+            stats.closed = row["closed"]
+        conn.execute(
+            """update companies co set last_polled_at = %(now)s, last_success_at = %(now)s,
+                 fail_count = 0, consecutive_404s = 0, first_404_at = null,
+                 job_ids_hash = coalesce(o.hash, co.job_ids_hash),
+                 last_intern_seen_at = case when o.interns then %(now)s
+                                            else co.last_intern_seen_at end,
+                 tier = case when o.interns and co.tier in ('warm', 'cold') then 'hot'
+                             else co.tier end
+               from (select u.cid, u.hash,
+                            u.interns or exists (select 1 from jobs where company_id = u.cid
+                                                                    and status = 'open') as interns
+                     from unnest(%(cids)s::bigint[], %(hashes)s::text[], %(interns)s::bool[])
+                          u(cid, hash, interns)) o
+               where co.id = o.cid""",
+            params,
+        )
+    return stats
+
+
 def ingest(conn: psycopg.Connection, outcome: CompanyOutcome, now: datetime) -> IngestStats:
     """Write one company's poll result in a single transaction."""
     company = outcome.company
+    if batchable(outcome):
+        return ingest_unchanged(conn, [outcome], now)
     with conn.transaction():
         if not outcome.ok:
             is_404 = outcome.status == 404
@@ -477,6 +589,7 @@ def ingest(conn: psycopg.Connection, outcome: CompanyOutcome, now: datetime) -> 
             """update companies set last_polled_at = %(now)s, last_success_at = %(now)s,
                  fail_count = 0, consecutive_404s = 0, first_404_at = null,
                  job_ids_hash = %(hash)s,
+                 jobs_hash = case when %(unchanged)s then jobs_hash else %(jobs_hash)s end,
                  last_intern_seen_at = case when %(interns)s then %(now)s
                                             else last_intern_seen_at end,
                  tier = case when %(interns)s and tier in ('warm', 'cold') then 'hot'
@@ -485,6 +598,8 @@ def ingest(conn: psycopg.Connection, outcome: CompanyOutcome, now: datetime) -> 
             {
                 "now": now,
                 "hash": outcome.ids_hash,
+                "jobs_hash": outcome.jobs_hash,
+                "unchanged": outcome.unchanged,
                 "interns": bool(outcome.jobs) or has_open,
                 "id": company.id,
             },
@@ -639,7 +754,8 @@ def get_lane_companies(
     conn: psycopg.Connection, *, lane: str, ats: list[str], now: datetime, limit: int = 2000
 ) -> list[Company]:
     rows = conn.execute(
-        f"""select id, name, ats, slug, job_ids_hash, workday_host, workday_site from companies
+        f"""select id, name, ats, slug, job_ids_hash, jobs_hash, workday_host, workday_site
+            from companies
             where ats = any(%(ats)s) and tier = 'hot' and fail_count < %(failing)s
               and ats <> all(%(aggregators)s) and ats <> all(%(cooling)s)
               and (ats <> 'workday' or last_polled_at is null
@@ -668,7 +784,8 @@ def get_sweep_companies(
     """Warm companies, cold ones due a re-poll, and the hot ones no lane takes: aggregators and
     companies that keep failing (they return to their lane once a poll succeeds)."""
     rows = conn.execute(
-        """select id, name, ats, slug, job_ids_hash, workday_host, workday_site from companies
+        """select id, name, ats, slug, job_ids_hash, jobs_hash, workday_host, workday_site
+           from companies
            where ats = any(%(ats)s) and ats <> all(%(cooling)s)
              and (tier = 'warm'
                   or (tier = 'cold' and (last_polled_at is null

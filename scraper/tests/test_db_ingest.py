@@ -118,8 +118,70 @@ def test_unchanged_hash_touches_only_seen_jobs(conn):
     db.ingest(conn, outcome(c, [raw("1")]), T0 + timedelta(minutes=5))
     db.ingest(conn, outcome(c, [raw("1")], unchanged=True), T0 + timedelta(minutes=10))
     by_title = {j["title"]: j for j in jobs(conn)}
-    assert by_title["Software Engineer Intern"]["last_seen_at"] == T0 + timedelta(minutes=10)
+    # last_seen_at is refreshed at most every SEEN_REFRESH on an unchanged board
+    assert by_title["Software Engineer Intern"]["last_seen_at"] == T0 + timedelta(minutes=5)
     assert by_title["Data Science Intern"]["status"] == "closed"
+    later = T0 + timedelta(minutes=5) + db.SEEN_REFRESH + timedelta(minutes=1)
+    db.ingest(conn, outcome(c, [raw("1")], unchanged=True), later)
+    assert {j["title"]: j for j in jobs(conn)}["Software Engineer Intern"]["last_seen_at"] == later
+
+
+def test_unchanged_boards_are_written_in_one_batch(conn):
+    a, b, z = company(conn, "acme"), company(conn, "beta"), company(conn, "zeta")
+    db.ingest(conn, outcome(a, [raw("a1"), raw("a2", title="Data Science Intern")]), T0)
+    db.ingest(conn, outcome(b, [raw("b1")]), T0)
+    db.ingest(conn, outcome(z, [raw("z1")]), T0)
+    t1 = T0 + timedelta(minutes=5)
+    db.ingest(conn, outcome(a, [raw("a1")]), t1)  # a2 missing once: miss_count 1
+    # A job missing with miss_count 0 on an unchanged board (e.g. it was reset by another board)
+    zid = conn.execute("select job_id from job_sources where source_job_id = 'z1'").fetchone()
+    t2 = T0 + timedelta(minutes=10)
+    batch = [
+        outcome(a, [raw("a1")], unchanged=True),
+        outcome(b, [raw("b1")], unchanged=True),
+        outcome(z, other(), unchanged=True),
+    ]
+    assert all(db.batchable(o) for o in batch)
+    stats = db.ingest_unchanged(conn, batch, t2)
+    assert (stats.new, stats.closed, stats.seen) == (0, 1, 3)
+    by_title = {j["title"]: j for j in jobs(conn)}
+    assert by_title["Data Science Intern"]["status"] == "closed"
+    assert by_title["Data Science Intern"]["closed_at"] == t2
+    z1 = conn.execute("select * from jobs where id = %s", (zid["job_id"],)).fetchone()
+    assert (z1["status"], z1["miss_count"]) == ("open", 1)
+    polled = {r["slug"]: r for r in conn.execute("select * from companies").fetchall()}
+    assert all(r["last_polled_at"] == t2 and r["last_success_at"] == t2 for r in polled.values())
+
+
+def test_batched_unchanged_board_resets_a_miss_counted_by_another_board(conn):
+    c = company(conn)
+    db.ingest(conn, outcome(c, [raw("1")]), T0)
+    conn.execute("update jobs set miss_count = 1")
+    db.ingest_unchanged(conn, [outcome(c, [raw("1")], unchanged=True)], T0 + timedelta(minutes=5))
+    [j] = jobs(conn)
+    assert (j["status"], j["miss_count"], j["last_seen_at"]) == (
+        "open", 0, T0 + timedelta(minutes=5),
+    )  # fmt: skip
+
+
+def test_batched_empty_or_truncated_board_counts_no_misses(conn):
+    c = company(conn)
+    db.ingest(conn, outcome(c, [raw("1")]), T0)
+    empty = outcome(c, [], unchanged=True)
+    truncated = outcome(c, other(), unchanged=True)
+    truncated.truncated = True
+    for i, o in enumerate([empty, truncated, empty]):
+        db.ingest_unchanged(conn, [o], T0 + timedelta(minutes=5 * (i + 1)))
+    [j] = jobs(conn)
+    assert (j["status"], j["miss_count"]) == ("open", 0)
+
+
+def test_unchanged_board_with_pending_or_rejected_ids_is_not_batched(conn):
+    c = company(conn)
+    o = outcome(c, [raw("1")], unchanged=True)
+    o.rejected_ids = {"x"}
+    assert not db.batchable(o)
+    assert not db.batchable(CompanyOutcome(company=c, ok=False, error="HTTP 500"))
 
 
 def test_failed_poll_closes_nothing_and_brief_404s_dont_deactivate(conn):
@@ -560,3 +622,40 @@ def test_seed_disabled_company_goes_inactive_and_its_open_jobs_close(conn):
         conn.execute("select tier from companies where slug = 'metaoff'").fetchone()["tier"]
         == "hot"
     )
+
+
+def test_board_with_only_non_intern_churn_is_batched_and_keeps_its_jobs(conn):
+    from scraper.models import FetchResult
+    from scraper.pipeline import process
+
+    c = company(conn)
+    first = process(c, FetchResult(jobs=[raw("1"), raw("x", title="Account Executive")]))
+    db.ingest(conn, first, T0)
+    row = conn.execute("select job_ids_hash, jobs_hash from companies").fetchone()
+    assert (row["job_ids_hash"], row["jobs_hash"]) == (first.ids_hash, first.jobs_hash)
+
+    c = db.get_companies(conn, ats=["greenhouse"], slug="acme")[0]
+    churn = process(c, FetchResult(jobs=[raw("1"), raw("y", title="Sales Lead")]))
+    assert db.batchable(churn)
+    later = T0 + timedelta(minutes=5)
+    stats = db.ingest(conn, churn, later)
+    assert (stats.new, stats.closed) == (0, 0)
+    [j] = jobs(conn)
+    assert j["status"] == "open"
+    row = conn.execute("select * from companies").fetchone()
+    assert (row["job_ids_hash"], row["jobs_hash"]) == (churn.ids_hash, first.jobs_hash)
+    assert row["last_intern_seen_at"] == later
+
+
+def test_unchanged_board_written_one_by_one_keeps_its_interns_hash(conn):
+    from scraper.models import FetchResult
+    from scraper.pipeline import process
+
+    c = company(conn)
+    db.ingest(conn, process(c, FetchResult(jobs=[raw("1")])), T0)
+    c = db.get_companies(conn, ats=["greenhouse"], slug="acme")[0]
+    out = process(c, FetchResult(jobs=[raw("1")], rejected_ids={"z"}))
+    assert out.unchanged and not db.batchable(out)
+    db.ingest(conn, out, T0 + timedelta(minutes=5))
+    assert conn.execute("select jobs_hash from companies").fetchone()["jobs_hash"] == c.jobs_hash
+    assert c.jobs_hash is not None

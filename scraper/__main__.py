@@ -244,7 +244,16 @@ def _poll_and_write(conn: psycopg.Connection, args: argparse.Namespace, started:
 
     new = closed = seen = 0
     errors: list[dict[str, Any]] = []
-    for o in outcomes:
+    # Most boards are unchanged on most polls: write them together (egress is per round trip).
+    rest = outcomes
+    if batch := [o for o in outcomes if db.batchable(o)]:
+        try:
+            stats = db.ingest_unchanged(conn, batch, datetime.now(UTC))
+            closed, seen = stats.closed, stats.seen
+            rest = [o for o in outcomes if not db.batchable(o)]
+        except Exception as e:  # fall back to writing them one by one
+            print(f"batched write failed ({type(e).__name__}): writing companies one by one")
+    for o in rest:
         try:
             stats = db.ingest(conn, o, datetime.now(UTC))
         except Exception as e:  # one bad company must not stop the run
@@ -325,7 +334,30 @@ def cmd_run(args: argparse.Namespace) -> int:
         return _run_once(args)
     if not os.environ.get("DATABASE_URL"):
         raise SystemExit("DATABASE_URL is not set (see .env.example)")
-    return run_loop(lambda: _run_once(args), args.loop_minutes * 60, args.every_seconds)
+    # One connection for the whole loop: each new one costs ~4 KB of TLS handshake egress.
+    held: list[psycopg.Connection] = []
+
+    def once() -> int:
+        if args.dry_run and args.company and args.ats:
+            return _run_once(args)
+        if held:
+            try:
+                held[0].execute("select 1")
+            except psycopg.Error:  # dropped while idle between cycles: reconnect
+                held.pop().close()
+        if not held:
+            held.append(_connect())
+        try:
+            return _poll_and_write(held[0], args, datetime.now(UTC))
+        except psycopg.Error:
+            held.pop().close()
+            raise
+
+    try:
+        return run_loop(once, args.loop_minutes * 60, args.every_seconds)
+    finally:
+        for conn in held:
+            conn.close()
 
 
 def main(argv: list[str] | None = None) -> int:

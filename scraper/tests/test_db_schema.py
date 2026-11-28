@@ -26,6 +26,7 @@ def test_migrate_is_idempotent(conn):
         "20261021120000_company_logos.sql",
         "20261021130000_logo_host.sql",
         "20261022000000_phenom_tiktok.sql",
+        "20261127000000_jobs_hash.sql",
     ]
 
 
