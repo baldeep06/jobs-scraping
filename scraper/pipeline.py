@@ -6,7 +6,7 @@ from scraper.adapters.base import STATEFUL_ATS, Adapter
 from scraper.dedupe import ids_hash
 from scraper.enrich import enrich
 from scraper.http import Fetcher, FetchError
-from scraper.models import Company, CompanyOutcome, FetchResult, RawJob
+from scraper.models import Company, CompanyOutcome, EnrichedJob, FetchResult, RawJob
 from scraper.normalize.location import parse_location
 
 # Bump when enrichment rules change so existing rows get re-enriched on the next poll.
@@ -28,6 +28,12 @@ def dominant_country(raws: list[RawJob]) -> str | None:
 def board_hash(seen: set[str]) -> str:
     """Change-detection hash. Includes ENRICH_VERSION so a rules change reprocesses every board."""
     return ids_hash([f"__enrich_v{ENRICH_VERSION}", *seen])
+
+
+def interns_hash(jobs: list[EnrichedJob]) -> str:
+    """Everything ingest() would write for a board's internships, so an equal hash means
+    re-ingesting them would change nothing. Short: it is read back on every company load."""
+    return ids_hash([f"__enrich_v{ENRICH_VERSION}", *(j.model_dump_json() for j in jobs)])[:16]
 
 
 def process(company: Company, result: FetchResult) -> CompanyOutcome:
@@ -62,6 +68,9 @@ def process(company: Company, result: FetchResult) -> CompanyOutcome:
         # Read but dropped by enrichment: remember it so the page is not opened again.
         kept = {j.raw.source_job_id for j in outcome.jobs}
         outcome.rejected_ids |= {r.source_job_id for r in result.jobs} - kept
+    if not result.pending_ids:
+        outcome.jobs_hash = interns_hash(outcome.jobs)
+        outcome.interns_unchanged = outcome.jobs_hash == company.jobs_hash
     return outcome
 
 
